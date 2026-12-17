@@ -38,17 +38,25 @@ impl Theme {
         rgba(0xffffff20).into()
     }
 
-    // Interactive pills / rows
+    // Interactive pills / rows — sunken/recessed pressed-in active tab style
     pub fn tab_active_bg() -> Hsla {
-        rgba(0xffffff2c).into()
+        rgba(0x00000062).into()
     }
 
     pub fn tab_active_border() -> Hsla {
-        rgba(0xffffff30).into()
+        rgba(0x00000048).into()
+    }
+
+    pub fn tab_active_inset_top() -> Hsla {
+        rgba(0x00000058).into()
+    }
+
+    pub fn tab_active_inset_bottom() -> Hsla {
+        rgba(0xffffff12).into()
     }
 
     pub fn tab_hover_bg() -> Hsla {
-        rgba(0xffffff1c).into()
+        rgba(0xffffff1a).into()
     }
 
     pub fn tab_drag_preview_bg() -> Hsla {

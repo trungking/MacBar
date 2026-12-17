@@ -2794,7 +2794,12 @@ extern "C" fn yes(_: &AnyObject, _: Sel) -> Bool {
 extern "C" fn dealloc_window(this: &AnyObject, _: Sel) {
     unsafe {
         drop_window_state(this);
-        let _: () = msg_send![super(this, class!(NSWindow)), dealloc];
+        let is_panel: Bool = msg_send![this, isKindOfClass: class!(NSPanel)];
+        if is_panel.as_bool() {
+            let _: () = msg_send![super(this, class!(NSPanel)), dealloc];
+        } else {
+            let _: () = msg_send![super(this, class!(NSWindow)), dealloc];
+        }
     }
 }
 
@@ -3693,7 +3698,12 @@ extern "C" fn close_window(this: &AnyObject, _: Sel) {
             callback();
         }
 
-        let _: () = msg_send![super(this, class!(NSWindow)), close];
+        let is_panel: Bool = msg_send![this, isKindOfClass: class!(NSPanel)];
+        if is_panel.as_bool() {
+            let _: () = msg_send![super(this, class!(NSPanel)), close];
+        } else {
+            let _: () = msg_send![super(this, class!(NSWindow)), close];
+        }
     }
 }
 

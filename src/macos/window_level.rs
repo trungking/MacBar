@@ -13,7 +13,8 @@ use objc2::{msg_send, MainThreadMarker};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSApplicationDidChangeScreenParametersNotification,
     NSScreen, NSStatusWindowLevel, NSView, NSWindow, NSWindowCollectionBehavior,
-    NSWindowStyleMask,
+    NSWindowStyleMask, NSWorkspace, NSWorkspaceDidWakeNotification,
+    NSWorkspaceScreensDidWakeNotification, NSWorkspaceSessionDidBecomeActiveNotification,
 };
 #[cfg(target_os = "macos")]
 use objc2_foundation::{
@@ -56,12 +57,41 @@ pub struct MonitorInfo {
     pub cocoa_frame: ScreenRect,
 }
 
+/// Disable macOS Touch Bar API integration for MacBar.
+/// MacBar is an Accessory taskbar with no Touch Bar items; disabling AppKit's automatic
+/// Touch Bar finder avoids unnecessary KVO observer churn on Touch Bar MacBooks.
+#[cfg(target_os = "macos")]
+pub fn disable_touch_bar_api() {
+    unsafe {
+        let defaults: *mut AnyObject =
+            msg_send![objc2::class!(NSUserDefaults), standardUserDefaults];
+        if !defaults.is_null() {
+            let key = NSString::from_str("NSFunctionBarAPIEnabled");
+            let no = NSNumber::new_bool(false);
+            let dict: *mut AnyObject = msg_send![
+                objc2::class!(NSDictionary),
+                dictionaryWithObject: &*no,
+                forKey: &*key
+            ];
+            if !dict.is_null() {
+                let _: () = msg_send![defaults, registerDefaults: dict];
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn disable_touch_bar_api() {}
+
 /// Set app to Accessory policy so it does not show in macOS Dock, Cmd+Tab, or hijack the menu bar.
 #[cfg(target_os = "macos")]
 pub fn set_accessory_activation_policy() {
     if let Some(mtm) = MainThreadMarker::new() {
         let app = NSApplication::sharedApplication(mtm);
         app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+        unsafe {
+            let _: () = msg_send![&*app, setAutomaticCustomizeTouchBarMenuItemEnabled: false];
+        }
     }
 }
 
@@ -380,13 +410,14 @@ pub fn configure_taskbar_window(
 ) {
 }
 
-/// Reposition an existing taskbar window when screen resolution/arrangement changes.
+/// Reposition an existing taskbar window when screen resolution/arrangement changes or after wake/unlock.
 #[cfg(target_os = "macos")]
 pub fn update_taskbar_frame(
     raw: RawWindowHandle,
     display_id: u32,
     bar_height: f64,
     bar_offset: f64,
+    ensure_visible: bool,
 ) {
     let Some(win) = extract_ns_window(raw) else {
         return;
@@ -396,12 +427,16 @@ pub fn update_taskbar_frame(
         let Some(win) = (unsafe { Retained::from_raw(win_ptr as *mut NSWindow) }) else {
             return;
         };
+        win.setLevel(NSStatusWindowLevel);
         if let Some(screen_frame) = find_cocoa_screen_frame(display_id) {
             let bar_frame = NSRect::new(
                 NSPoint::new(screen_frame.origin.x, screen_frame.origin.y + bar_offset),
                 NSSize::new(screen_frame.size.width, bar_height),
             );
             win.setFrame_display(bar_frame, true);
+        }
+        if ensure_visible {
+            win.orderFrontRegardless();
         }
     });
 }
@@ -412,6 +447,7 @@ pub fn update_taskbar_frame(
     _display_id: u32,
     _bar_height: f64,
     _bar_offset: f64,
+    _ensure_visible: bool,
 ) {
 }
 
@@ -735,12 +771,14 @@ pub fn hide_window(raw: RawWindowHandle) {
 #[cfg(not(target_os = "macos"))]
 pub fn hide_window(_raw: RawWindowHandle) {}
 
-/// Subscribe to macOS display reconfiguration events (plug/unplug/resize/rearrange monitors).
+/// Subscribe to macOS display reconfiguration, system wake, display wake, and lock-screen unlock
+/// events so MacBar automatically reconciles and restores every display's bar after sleep/lock.
 #[cfg(target_os = "macos")]
-pub fn install_screen_change_observer(tx: Sender<()>) {
+pub fn install_screen_change_observer(screen_tx: Sender<()>, wake_tx: Sender<()>) {
     let center = NSNotificationCenter::defaultCenter();
+    let tx_screen = screen_tx.clone();
     let block = RcBlock::new(move |_notif: std::ptr::NonNull<NSNotification>| {
-        let _ = tx.try_send(());
+        let _ = tx_screen.try_send(());
     });
     let observer = unsafe {
         center.addObserverForName_object_queue_usingBlock(
@@ -750,12 +788,40 @@ pub fn install_screen_change_observer(tx: Sender<()>) {
             &block,
         )
     };
-    // Keep alive for process lifetime
     std::mem::forget(observer);
+
+    // Also re-sync bars on system wake, screen wake, and session unlock (returning from Lock Screen).
+    let ws_center = NSWorkspace::sharedWorkspace().notificationCenter();
+    let wake_names = unsafe {
+        [
+            NSWorkspaceDidWakeNotification,
+            NSWorkspaceScreensDidWakeNotification,
+            NSWorkspaceSessionDidBecomeActiveNotification,
+        ]
+    };
+    for name in wake_names {
+        let tx_s = screen_tx.clone();
+        let tx_w = wake_tx.clone();
+        let ws_block = RcBlock::new(move |_notif: std::ptr::NonNull<NSNotification>| {
+            let _ = tx_s.try_send(());
+            let _ = tx_w.try_send(());
+            // External monitors often finish renegotiating geometry 300-600ms after unlock/wake.
+            let tx_s_later = tx_s.clone();
+            let tx_w_later = tx_w.clone();
+            dispatch_main_after_ms(600, move || {
+                let _ = tx_s_later.try_send(());
+                let _ = tx_w_later.try_send(());
+            });
+        });
+        let obs = unsafe {
+            ws_center.addObserverForName_object_queue_usingBlock(Some(name), None, None, &ws_block)
+        };
+        std::mem::forget(obs);
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn install_screen_change_observer(_tx: Sender<()>) {}
+pub fn install_screen_change_observer(_screen_tx: Sender<()>, _wake_tx: Sender<()>) {}
 
 #[cfg(test)]
 mod tests {

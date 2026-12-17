@@ -1663,138 +1663,187 @@ fn try_ax_minimize(win: ax_ffi::AXUIElementRef) -> bool {
     pressed
 }
 
-/// Focus a specific window (unminimizing if minimized) or minimize it if already active.
 #[cfg(target_os = "macos")]
-pub fn activate_or_minimize_window(item: WindowItem, minimize_if_focused: bool) {
+fn notify_watcher_after_action(wake_tx: Option<Sender<()>>) {
+    if let Some(tx) = wake_tx {
+        let _ = tx.try_send(());
+        std::thread::sleep(Duration::from_millis(70));
+        let _ = tx.try_send(());
+    }
+}
+
+/// Focus a specific window (unminimizing if minimized) or minimize it if already active.
+/// Pass `wake_tx` so `window-watcher` is woken *after* the OS switch completes (no premature poll race).
+#[cfg(target_os = "macos")]
+pub fn activate_or_minimize_window(
+    item: WindowItem,
+    minimize_if_focused: bool,
+    wake_tx: Option<Sender<()>>,
+) {
     std::thread::spawn(move || {
-        use ax_ffi::*;
+        objc2::rc::autoreleasepool(|_| {
+            use ax_ffi::*;
 
-        let app: Option<Retained<NSRunningApplication>> =
-            NSRunningApplication::runningApplicationWithProcessIdentifier(item.pid);
+            let app: Option<Retained<NSRunningApplication>> =
+                NSRunningApplication::runningApplicationWithProcessIdentifier(item.pid);
 
-        if minimize_if_focused && item.is_focused && !item.is_minimized {
-            mark_window_minimized(item.id);
-            if is_accessibility_trusted() {
-                if let Some(win) = find_ax_window(item.pid, item.id, item.ax_index) {
-                    let ok = try_ax_minimize(win);
-                    unsafe { CFRelease(win) };
-                    if ok {
-                        return;
+            if minimize_if_focused && item.is_focused && !item.is_minimized {
+                mark_window_minimized(item.id);
+                let mut minimized = false;
+                if is_accessibility_trusted() {
+                    if let Some(win) = find_ax_window(item.pid, item.id, item.ax_index) {
+                        minimized = try_ax_minimize(win);
+                        unsafe { CFRelease(win) };
                     }
                 }
-            }
-            if let Some(app) = app {
-                let _ = app.hide();
-            }
-            return;
-        }
-
-        // Bring this specific window to the front!
-        // Keep it protected during the unminimize animation so it never flickers or jumps tabs;
-        // `poll_snapshot` clears the minimized marker as soon as the window is visible on screen.
-        if item.is_minimized {
-            mark_window_unminimizing(item.id);
-        } else {
-            unmark_window_minimized(item.id);
-        }
-        if let Some(app) = &app {
-            let _ = app.unhide();
-        }
-
-        if is_accessibility_trusted() {
-            if let Some(win) = find_ax_window(item.pid, item.id, item.ax_index) {
-                if unsafe { ax_copy_bool(win, "AXMinimized") }.unwrap_or(false) {
-                    unsafe { ax_set_bool(win, "AXMinimized", false) };
+                if !minimized {
+                    if let Some(app) = app {
+                        let _ = app.hide();
+                    }
                 }
+                notify_watcher_after_action(wake_tx);
+                return;
+            }
+
+            // Bring this specific window to the front!
+            // Keep it protected during the unminimize animation so it never flickers or jumps tabs;
+            // `poll_snapshot` clears the minimized marker as soon as the window is visible on screen.
+            if item.is_minimized {
+                mark_window_unminimizing(item.id);
+            } else {
+                unmark_window_minimized(item.id);
+            }
+            if let Some(app) = &app {
+                let _ = app.unhide();
+            }
+
+            // Fast path: when not minimized, activate the app immediately (<1ms) before AX raise
+            // so macOS switches focus without waiting for Mach IPC first.
+            if !item.is_minimized {
                 if let Some(app) = &app {
                     #[allow(deprecated)]
                     let _ = app.activateWithOptions(
                         NSApplicationActivationOptions::ActivateIgnoringOtherApps,
                     );
                 }
-                unsafe {
-                    ax_set_bool(win, "AXMain", true);
-                    ax_perform_action(win, "AXRaise");
-                    CFRelease(win);
-                }
-                return;
             }
-        }
 
-        if let Some(app) = app {
-            #[allow(deprecated)]
-            let _ = app.activateWithOptions(
-                NSApplicationActivationOptions::ActivateIgnoringOtherApps,
-            );
-        }
+            let mut handled_via_ax = false;
+            if is_accessibility_trusted() {
+                if let Some(win) = find_ax_window(item.pid, item.id, item.ax_index) {
+                    if item.is_minimized
+                        && unsafe { ax_copy_bool(win, "AXMinimized") }.unwrap_or(false)
+                    {
+                        unsafe { ax_set_bool(win, "AXMinimized", false) };
+                    }
+                    if item.is_minimized {
+                        if let Some(app) = &app {
+                            #[allow(deprecated)]
+                            let _ = app.activateWithOptions(
+                                NSApplicationActivationOptions::ActivateIgnoringOtherApps,
+                            );
+                        }
+                    }
+                    unsafe {
+                        ax_set_bool(win, "AXMain", true);
+                        ax_perform_action(win, "AXRaise");
+                        CFRelease(win);
+                    }
+                    handled_via_ax = true;
+                }
+            }
 
-        // In fallback mode (no Accessibility), reopening the app bundle via `open` asks macOS
-        // to deminiaturize a window that was minimized to the Dock.
-        if !is_accessibility_trusted() && item.is_minimized && !item.app_path.is_empty() {
-            let _ = std::process::Command::new("/usr/bin/open")
-                .arg(&item.app_path)
-                .spawn();
-        }
+            if !handled_via_ax && item.is_minimized {
+                if let Some(app) = &app {
+                    #[allow(deprecated)]
+                    let _ = app.activateWithOptions(
+                        NSApplicationActivationOptions::ActivateIgnoringOtherApps,
+                    );
+                }
+                // In fallback mode (no Accessibility), reopening the app bundle via `open` asks macOS
+                // to deminiaturize a window that was minimized to the Dock.
+                if !is_accessibility_trusted() && !item.app_path.is_empty() {
+                    let _ = std::process::Command::new("/usr/bin/open")
+                        .arg(&item.app_path)
+                        .spawn();
+                }
+            }
+
+            notify_watcher_after_action(wake_tx);
+        });
     });
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn activate_or_minimize_window(_item: WindowItem, _minimize_if_focused: bool) {}
+pub fn activate_or_minimize_window(
+    _item: WindowItem,
+    _minimize_if_focused: bool,
+    _wake_tx: Option<Sender<()>>,
+) {
+}
 
 /// Explicitly minimize a window.
 #[cfg(target_os = "macos")]
-pub fn minimize_window(item: WindowItem) {
+pub fn minimize_window(item: WindowItem, wake_tx: Option<Sender<()>>) {
     std::thread::spawn(move || {
-        use ax_ffi::*;
-        mark_window_minimized(item.id);
-        if is_accessibility_trusted() {
-            if let Some(win) = find_ax_window(item.pid, item.id, item.ax_index) {
-                let ok = try_ax_minimize(win);
-                unsafe { CFRelease(win) };
-                if ok {
-                    return;
+        objc2::rc::autoreleasepool(|_| {
+            use ax_ffi::*;
+            mark_window_minimized(item.id);
+            let mut minimized = false;
+            if is_accessibility_trusted() {
+                if let Some(win) = find_ax_window(item.pid, item.id, item.ax_index) {
+                    minimized = try_ax_minimize(win);
+                    unsafe { CFRelease(win) };
                 }
             }
-        }
-        if let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(item.pid) {
-            let _ = app.hide();
-        }
+            if !minimized {
+                if let Some(app) =
+                    NSRunningApplication::runningApplicationWithProcessIdentifier(item.pid)
+                {
+                    let _ = app.hide();
+                }
+            }
+            notify_watcher_after_action(wake_tx);
+        });
     });
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn minimize_window(_item: WindowItem) {}
+pub fn minimize_window(_item: WindowItem, _wake_tx: Option<Sender<()>>) {}
 
 /// Explicitly close a window via its AX close button.
 #[cfg(target_os = "macos")]
-pub fn close_window(item: WindowItem) {
+pub fn close_window(item: WindowItem, wake_tx: Option<Sender<()>>) {
     std::thread::spawn(move || {
-        use ax_ffi::*;
-        if !is_accessibility_trusted() {
-            return;
-        }
-        if let Some(win) = find_ax_window(item.pid, item.id, item.ax_index) {
-            let k_close = cf_str("AXCloseButton");
-            let mut btn_ref: CFTypeRef = std::ptr::null();
-            if unsafe { AXUIElementCopyAttributeValue(win, k_close, &mut btn_ref) }
-                == K_AX_ERROR_SUCCESS
-                && !btn_ref.is_null()
-            {
+        objc2::rc::autoreleasepool(|_| {
+            use ax_ffi::*;
+            if !is_accessibility_trusted() {
+                return;
+            }
+            if let Some(win) = find_ax_window(item.pid, item.id, item.ax_index) {
+                let k_close = cf_str("AXCloseButton");
+                let mut btn_ref: CFTypeRef = std::ptr::null();
+                if unsafe { AXUIElementCopyAttributeValue(win, k_close, &mut btn_ref) }
+                    == K_AX_ERROR_SUCCESS
+                    && !btn_ref.is_null()
+                {
+                    unsafe {
+                        ax_perform_action(btn_ref, "AXPress");
+                        CFRelease(btn_ref);
+                    }
+                }
                 unsafe {
-                    ax_perform_action(btn_ref, "AXPress");
-                    CFRelease(btn_ref);
+                    CFRelease(k_close);
+                    CFRelease(win);
                 }
             }
-            unsafe {
-                CFRelease(k_close);
-                CFRelease(win);
-            }
-        }
+            notify_watcher_after_action(wake_tx);
+        });
     });
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn close_window(_item: WindowItem) {}
+pub fn close_window(_item: WindowItem, _wake_tx: Option<Sender<()>>) {}
 
 /// Gracefully quit an application by PID.
 #[cfg(target_os = "macos")]

@@ -170,16 +170,24 @@ fn handle_pinned_click(
     };
 
     if let Some(win) = matching_win {
-        activate_or_minimize_window(win, true);
+        let wake_tx = model.update(cx, |m, cx| {
+            if win.is_focused && !win.is_minimized {
+                m.optimistic_minimize_window(win.id);
+            } else {
+                m.optimistic_focus_window(win.id);
+            }
+            cx.notify();
+            m.wake_watcher.clone()
+        });
+        activate_or_minimize_window(win, true, Some(wake_tx));
     } else {
         model.update(cx, |m, cx| {
             m.config.record_recent_app(&app_path);
             cx.notify();
         });
         crate::macos::apps::launch_app(&app_path);
+        model.read(cx).wake_window_watcher();
     }
-
-    model.read(cx).wake_window_watcher();
 }
 
 fn open_bar_context_menu(
@@ -366,16 +374,16 @@ impl Render for TaskbarView {
         let ax_trusted = model_ref.snapshot.accessibility_trusted;
         let bar_height = model_ref.config.bar_height;
         let tab_width = model_ref.config.tab_width;
-        // Symmetric outer bar padding (top == bottom == left == right == edge_pad)
-        // and uniform square icon buttons + equal icon sizing across Start, pinned, and window tabs.
+        // Symmetric outer bar padding (top == bottom == left == right)
+        // and uniform icon sizing across Start, pinned, and full-height recessed window tabs.
         let edge_pad: f32 = if bar_height >= 48.0 { 4.0 } else { 3.0 };
         let item_height = (bar_height - 2.0 * edge_pad).clamp(32.0, 50.0);
         let bar_icon_size = model_ref
             .config
             .pinned_icon_size
             .min((item_height - 4.0).max(24.0));
-        // Inner padding inside every pill (all pills keep a 1px border box so top == bottom == left == icon_pad)
-        let icon_pad = ((item_height - 2.0 - bar_icon_size) / 2.0).max(1.0);
+        // Full-height tab inner padding around icon: top == bottom == left == tab_icon_pad
+        let tab_icon_pad = ((bar_height - 2.0 - bar_icon_size) / 2.0).max(2.0);
         let icon_btn_size = item_height;
 
         // Per-monitor window filtering: each monitor shows ONLY windows open on THIS monitor,
@@ -434,12 +442,14 @@ impl Render for TaskbarView {
             })
             .child(
                 div()
+                    .relative()
                     .w(px(icon_btn_size))
                     .h(px(icon_btn_size))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(px(8.0))
+                    .rounded(px(6.0))
+                    .overflow_hidden()
                     .border_1()
                     .when(start_active, |s| {
                         s.bg(Theme::tab_active_bg())
@@ -448,6 +458,26 @@ impl Render for TaskbarView {
                     .when(!start_active, |s| {
                         s.border_color(gpui::transparent_black())
                             .group_hover(start_group, |h| h.bg(Theme::tab_hover_bg()))
+                    })
+                    .when(start_active, |s| {
+                        s.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .right_0()
+                                .h(px(1.0))
+                                .bg(Theme::tab_active_inset_top()),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .bottom_0()
+                                .left_0()
+                                .right_0()
+                                .h(px(1.0))
+                                .bg(Theme::tab_active_inset_bottom()),
+                        )
                     })
                     .when_some(start_icon, |el, icon| {
                         el.child(
@@ -652,6 +682,7 @@ impl Render for TaskbarView {
                     .min_w(px(64.0))
                     .max_w(px(tab_width))
                     .h_full()
+                    .pt(px(1.0))
                     .flex_shrink(1.0)
                     .flex()
                     .items_center()
@@ -660,8 +691,16 @@ impl Render for TaskbarView {
                         cx.stop_propagation();
                         hide_context_menu(cx);
                         hide_start_menu(cx);
-                        activate_or_minimize_window(win_left.clone(), true);
-                        model_left.read(cx).wake_window_watcher();
+                        let wake_tx = model_left.update(cx, |m, cx| {
+                            if win_left.is_focused && !win_left.is_minimized {
+                                m.optimistic_minimize_window(win_left.id);
+                            } else {
+                                m.optimistic_focus_window(win_left.id);
+                            }
+                            cx.notify();
+                            m.wake_watcher.clone()
+                        });
+                        activate_or_minimize_window(win_left.clone(), true, Some(wake_tx));
                     })
                     .on_drag(drag_payload, |info: &DragWindowTab, _, _, cx| {
                         cx.new(|_| info.clone())
@@ -693,8 +732,8 @@ impl Render for TaskbarView {
                     .on_mouse_down(MouseButton::Middle, move |_, _, cx| {
                         cx.stop_propagation();
                         hide_context_menu(cx);
-                        close_window(win_mid.clone());
-                        model_mid.read(cx).wake_window_watcher();
+                        let wake_tx = model_mid.read(cx).wake_watcher.clone();
+                        close_window(win_mid.clone(), Some(wake_tx));
                     })
                     .on_mouse_down(MouseButton::Right, move |event, window, cx| {
                         cx.stop_propagation();
@@ -711,14 +750,15 @@ impl Render for TaskbarView {
                         div()
                             .relative()
                             .w_full()
-                            .h(px(item_height))
-                            .pl(px(icon_pad))
-                            .pr(px(icon_pad + 6.0))
+                            .h_full()
+                            .pl(px(tab_icon_pad))
+                            .pr(px(tab_icon_pad + 5.0))
                             .flex()
                             .flex_row()
                             .items_center()
                             .gap(px(6.0))
-                            .rounded(px(8.0))
+                            .rounded(px(5.0))
+                            .overflow_hidden()
                             .border_1()
                             .when(is_focused, |s| {
                                 s.bg(Theme::tab_active_bg())
@@ -727,6 +767,26 @@ impl Render for TaskbarView {
                             .when(!is_focused, |s| {
                                 s.border_color(gpui::transparent_black())
                                     .group_hover(tab_group, |h| h.bg(Theme::tab_hover_bg()))
+                            })
+                            .when(is_focused, |s| {
+                                s.child(
+                                    div()
+                                        .absolute()
+                                        .top_0()
+                                        .left_0()
+                                        .right_0()
+                                        .h(px(1.5))
+                                        .bg(Theme::tab_active_inset_top()),
+                                )
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .bottom_0()
+                                        .left_0()
+                                        .right_0()
+                                        .h(px(1.0))
+                                        .bg(Theme::tab_active_inset_bottom()),
+                                )
                             })
                             .child(if let Some(icon) = icon {
                                 img(icon)
@@ -761,9 +821,9 @@ impl Render for TaskbarView {
                                     .text_ellipsis()
                                     .text_size(px(13.0))
                                     .font_weight(if is_focused {
-                                        FontWeight::MEDIUM
+                                        FontWeight::BOLD
                                     } else {
-                                        FontWeight::NORMAL
+                                        FontWeight::MEDIUM
                                     })
                                     .text_color(text_color)
                                     .child(title),

@@ -1,6 +1,6 @@
 [package]
 name = "macbar"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "MIT"
 authors = ["trungking"]
@@ -82,6 +82,7 @@ objc2-core-graphics = { version = "0.3", features = [
 block2 = "0.6"
 
 [patch.crates-io]
+accesskit_macos = { path = "patches/accesskit_macos" }
 gpui = { path = "patches/gpui" }
 gpui-macros = { path = "patches/gpui-macros" }
 gpui_platform = { path = "patches/gpui_platform" }

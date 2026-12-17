@@ -69,7 +69,7 @@ APP_DIR="${ROOT_DIR}/target/${TARGET_SUBDIR}/MacBar.app"
 BIN_PATH="${ROOT_DIR}/target/${TARGET_SUBDIR}/MacBar"
 
 echo "Building MacBar (${PROFILE}${TARGET:+, target=${TARGET}})..."
-cargo build ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"} --manifest-path "${ROOT_DIR}/Cargo.toml"
+MACBAR_VERSION="${VERSION}" cargo build ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"} --manifest-path "${ROOT_DIR}/Cargo.toml"
 
 echo "Packaging ${APP_DIR} (v${VERSION})..."
 rm -rf "${APP_DIR}"

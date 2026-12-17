@@ -13,8 +13,8 @@ use crate::macos::hotkey::{
 use crate::macos::icons::IconCache;
 use crate::macos::window_level::{
     configure_context_menu_window, configure_start_menu_window, configure_taskbar_window,
-    install_screen_change_observer, list_monitors_quartz, set_accessory_activation_policy,
-    MonitorInfo,
+    disable_touch_bar_api, install_screen_change_observer, list_monitors_quartz,
+    set_accessory_activation_policy, MonitorInfo,
 };
 use crate::macos::windows::{
     install_workspace_observers, spawn_ax_resize_observer, spawn_window_watcher, WindowSnapshot,
@@ -380,14 +380,18 @@ fn main() {
 
     let hotkey_state = HotkeySharedState::new(config.effective_start_hotkey());
 
+    // Disable AppKit Touch Bar API before NSApplication initializes to prevent unnecessary
+    // `_NSTouchBarFinderObservation` KVO observers on Touch Bar MacBooks.
+    disable_touch_bar_api();
+
     let app = gpui_platform::application();
     app.run(move |cx: &mut App| {
         // Accessory policy: no Dock icon, no Cmd+Tab entry, never steals top macOS menu bar
         set_accessory_activation_policy();
 
-        // Install instant native macOS Workspace, Display hot-plug, and zero-permission Ctrl+Esc hotkey
+        // Install instant native macOS Workspace, Display hot-plug/wake/unlock, and zero-permission Ctrl+Esc hotkey
         install_workspace_observers(wake_tx.clone());
-        install_screen_change_observer(screen_tx.clone());
+        install_screen_change_observer(screen_tx.clone(), wake_tx.clone());
         install_carbon_ctrl_esc_hotkey(hotkey_state.clone(), hotkey_tx.clone());
 
         // Start background workers (0% UI thread overhead)
@@ -590,7 +594,9 @@ fn main() {
                 });
 
                 if let Some(new_monitors) = updated_monitors {
-                    last_monitors = new_monitors;
+                    if !new_monitors.is_empty() {
+                        last_monitors = new_monitors;
+                    }
                 }
             }
         })

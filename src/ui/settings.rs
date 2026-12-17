@@ -8,6 +8,13 @@ use gpui::{
     Subscription, Window,
 };
 
+/// Returns the compiled MacBar version (prefers `MACBAR_VERSION` from release tag, else `Cargo.toml`).
+pub fn app_version() -> &'static str {
+    option_env!("MACBAR_VERSION")
+        .filter(|v| !v.is_empty())
+        .unwrap_or(env!("CARGO_PKG_VERSION"))
+}
+
 /// Scrollable, resizable Taskbar Settings window with live-applied sizing,
 /// Safe Area, macOS Dock hiding, and a universal "Record Hotkey" recorder.
 pub struct SettingsView {
@@ -869,6 +876,8 @@ impl Render for SettingsView {
                     .child("Open Config Folder"),
             );
 
+        let version_label = format!("MacBar v{}", app_version());
+
         div()
             .id("settings-root")
             .size_full()
@@ -891,12 +900,33 @@ impl Render for SettingsView {
                     .gap(px(12.0))
                     .child(
                         div()
+                            .w_full()
                             .flex_shrink_0()
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(Theme::text_muted())
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
                             .px(px(4.0))
-                            .child("APPEARANCE & SIZING"),
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Theme::text_muted())
+                                    .child("APPEARANCE & SIZING"),
+                            )
+                            .child(
+                                div()
+                                    .px(px(8.0))
+                                    .py(px(2.0))
+                                    .rounded_full()
+                                    .bg(Theme::control_bg())
+                                    .border_1()
+                                    .border_color(Theme::settings_card_border())
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(Theme::text_secondary())
+                                    .child(version_label.clone()),
+                            ),
                     )
                     .child(appearance_card)
                     .child(
@@ -910,7 +940,18 @@ impl Render for SettingsView {
                             .child("SYSTEM & SHORTCUTS"),
                     )
                     .child(system_card)
-                    .child(footer),
+                    .child(footer)
+                    .child(
+                        div()
+                            .w_full()
+                            .flex_shrink_0()
+                            .pt(px(2.0))
+                            .flex()
+                            .justify_center()
+                            .text_size(px(11.0))
+                            .text_color(Theme::text_muted())
+                            .child(format!("{} • MIT License", version_label)),
+                    ),
             )
     }
 }

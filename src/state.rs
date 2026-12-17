@@ -85,6 +85,10 @@ pub struct AppModel {
     pub wake_watcher: Sender<()>,
     pub rescan_apps_tx: Sender<()>,
     pub preload_all_icons_tx: Sender<()>,
+    /// Short-lived optimistic UI focus/minimize state applied immediately on click (0ms latency)
+    /// and reconciled once macOS confirms the window switch (prevents double-flicker).
+    pub optimistic_focus: Option<(u32, Instant)>,
+    pub optimistic_minimize: Option<(u32, Instant)>,
 }
 
 impl AppModel {
@@ -122,6 +126,8 @@ impl AppModel {
             wake_watcher,
             rescan_apps_tx,
             preload_all_icons_tx,
+            optimistic_focus: None,
+            optimistic_minimize: None,
         }
     }
 
@@ -145,11 +151,76 @@ impl AppModel {
             .to_string()
     }
 
+    /// Optimistically highlight `win_id` as focused on the exact click frame (0ms UI latency)
+    /// while macOS completes app activation / `AXRaise` asynchronously.
+    pub fn optimistic_focus_window(&mut self, win_id: u32) {
+        self.optimistic_minimize = None;
+        self.optimistic_focus = Some((win_id, Instant::now()));
+        for w in &mut self.snapshot.windows {
+            if w.id == win_id {
+                w.is_focused = true;
+                w.is_minimized = false;
+            } else {
+                w.is_focused = false;
+            }
+        }
+    }
+
+    /// Optimistically mark `win_id` as minimized/unfocused on the exact click frame.
+    pub fn optimistic_minimize_window(&mut self, win_id: u32) {
+        self.optimistic_focus = None;
+        self.optimistic_minimize = Some((win_id, Instant::now()));
+        for w in &mut self.snapshot.windows {
+            if w.id == win_id {
+                w.is_focused = false;
+                w.is_minimized = true;
+            }
+        }
+    }
+
     /// Update the live snapshot and reconcile `window_order` so:
     /// 1. Existing windows preserve the user's dragged order.
     /// 2. Newly opened windows of pinned apps appear at the front (in pinned order, before unpinned windows).
     /// 3. Newly opened windows of non-pinned apps are appended to the end.
-    pub fn apply_snapshot(&mut self, snap: WindowSnapshot) {
+    pub fn apply_snapshot(&mut self, mut snap: WindowSnapshot) {
+        if let Some((target_id, at)) = self.optimistic_focus {
+            let confirmed = snap
+                .windows
+                .iter()
+                .any(|w| w.id == target_id && w.is_focused && !w.is_minimized);
+            if confirmed || at.elapsed() > Duration::from_millis(300) {
+                self.optimistic_focus = None;
+            } else if snap.windows.iter().any(|w| w.id == target_id) {
+                for w in &mut snap.windows {
+                    if w.id == target_id {
+                        w.is_focused = true;
+                        w.is_minimized = false;
+                    } else {
+                        w.is_focused = false;
+                    }
+                }
+            }
+        }
+
+        if let Some((target_id, at)) = self.optimistic_minimize {
+            let confirmed = snap
+                .windows
+                .iter()
+                .find(|w| w.id == target_id)
+                .map(|w| w.is_minimized || !w.is_focused)
+                .unwrap_or(true);
+            if confirmed || at.elapsed() > Duration::from_millis(350) {
+                self.optimistic_minimize = None;
+            } else {
+                for w in &mut snap.windows {
+                    if w.id == target_id {
+                        w.is_focused = false;
+                        w.is_minimized = true;
+                    }
+                }
+            }
+        }
+
         self.snapshot = snap;
         self.sync_window_order();
     }
@@ -737,7 +808,8 @@ pub fn refresh_all_taskbar_frames(cx: &App) {
     let bar_height = reg.model.read(cx).config.bar_height as f64;
     let bar_offset = reg.bar_offset;
     for (&display_id, &(_, raw)) in &reg.taskbar_windows {
-        update_taskbar_frame(raw, display_id, bar_height, bar_offset);
+        let visible = !reg.hidden_fullscreen_displays.contains(&display_id);
+        update_taskbar_frame(raw, display_id, bar_height, bar_offset, visible);
     }
 }
 
@@ -761,16 +833,24 @@ pub fn execute_menu_action(action: MenuAction, cx: &mut App) {
     match action {
         MenuAction::FocusWindow(item) => {
             hide_start_menu(cx);
-            crate::macos::windows::activate_or_minimize_window(item, false);
-            model.read(cx).wake_window_watcher();
+            let wake_tx = model.update(cx, |m, cx| {
+                m.optimistic_focus_window(item.id);
+                cx.notify();
+                m.wake_watcher.clone()
+            });
+            crate::macos::windows::activate_or_minimize_window(item, false, Some(wake_tx));
         }
         MenuAction::MinimizeWindow(item) => {
-            crate::macos::windows::minimize_window(item);
-            model.read(cx).wake_window_watcher();
+            let wake_tx = model.update(cx, |m, cx| {
+                m.optimistic_minimize_window(item.id);
+                cx.notify();
+                m.wake_watcher.clone()
+            });
+            crate::macos::windows::minimize_window(item, Some(wake_tx));
         }
         MenuAction::CloseWindow(item) => {
-            crate::macos::windows::close_window(item);
-            model.read(cx).wake_window_watcher();
+            let wake_tx = model.read(cx).wake_watcher.clone();
+            crate::macos::windows::close_window(item, Some(wake_tx));
         }
         MenuAction::QuitAppPid(pid) => {
             crate::macos::windows::quit_app(pid);
@@ -888,8 +968,14 @@ pub fn sync_fullscreen_visibility(fullscreen_displays: &HashSet<u32>, cx: &mut A
     }
 }
 
-/// Reconcile docked taskbar windows whenever monitors are plugged, unplugged, or resized.
+/// Reconcile docked taskbar windows whenever monitors are plugged, unplugged, resized, or wake.
 pub fn reconcile_monitor_taskbars(monitors: &[MonitorInfo], cx: &mut App) {
+    // During display sleep or lock-screen transitions CoreGraphics can briefly report 0 active
+    // displays. Never tear down all taskbar windows on a transient empty list.
+    if monitors.is_empty() {
+        return;
+    }
+
     let live_ids: HashSet<u32> = monitors.iter().map(|m| m.display_id).collect();
     let (model, bar_offset) = {
         let reg = cx.global::<WindowRegistry>();
@@ -912,10 +998,10 @@ pub fn reconcile_monitor_taskbars(monitors: &[MonitorInfo], cx: &mut App) {
         reg.hidden_fullscreen_displays
             .retain(|id| live_ids.contains(id));
 
-        let existing: Vec<(u32, RawWindowHandle)> = reg
+        let existing: Vec<(u32, RawWindowHandle, bool)> = reg
             .taskbar_windows
             .iter()
-            .map(|(&id, (_, raw))| (id, *raw))
+            .map(|(&id, (_, raw))| (id, *raw, !reg.hidden_fullscreen_displays.contains(&id)))
             .collect();
 
         (existing, removed)
@@ -928,13 +1014,13 @@ pub fn reconcile_monitor_taskbars(monitors: &[MonitorInfo], cx: &mut App) {
         });
     }
 
-    // Reposition existing bars (in case resolution/docking arrangement changed)
-    for (id, raw) in &existing_ids {
-        update_taskbar_frame(*raw, *id, bar_height, bar_offset);
+    // Reposition & re-surface existing bars (in case resolution changed or WindowServer hid them on lock)
+    for (id, raw, ensure_visible) in &existing_ids {
+        update_taskbar_frame(*raw, *id, bar_height, bar_offset, *ensure_visible);
     }
 
     // Open new bars for newly connected displays
-    let existing_set: HashSet<u32> = existing_ids.iter().map(|(id, _)| *id).collect();
+    let existing_set: HashSet<u32> = existing_ids.iter().map(|(id, _, _)| *id).collect();
     for monitor in monitors {
         if !existing_set.contains(&monitor.display_id) {
             crate::open_taskbar_for_monitor(monitor, model.clone(), cx);
@@ -1056,5 +1142,43 @@ mod tests {
             .map(|w| w.id)
             .collect();
         assert_eq!(ids, vec![3, 1, 2]);
+    }
+
+    #[test]
+    fn optimistic_focus_prevents_stale_snapshot_flicker() {
+        let mut model = mk_model(vec![]);
+        let mut w1 = mk_win(1, "/Apps/Chrome.app", 1);
+        w1.is_focused = true;
+        let w2 = mk_win(2, "/Apps/Telegram.app", 1);
+
+        model.apply_snapshot(WindowSnapshot {
+            windows: vec![w1.clone(), w2.clone()],
+            ..Default::default()
+        });
+
+        // User clicks Telegram (win 2) -> instant optimistic focus
+        model.optimistic_focus_window(2);
+        assert!(model.snapshot.windows.iter().find(|w| w.id == 2).unwrap().is_focused);
+        assert!(!model.snapshot.windows.iter().find(|w| w.id == 1).unwrap().is_focused);
+
+        // A stale snapshot arrives mid-switch still claiming win 1 is focused -> shielded!
+        model.apply_snapshot(WindowSnapshot {
+            windows: vec![w1.clone(), w2.clone()],
+            ..Default::default()
+        });
+        assert!(model.snapshot.windows.iter().find(|w| w.id == 2).unwrap().is_focused);
+        assert!(model.optimistic_focus.is_some());
+
+        // Real post-switch snapshot confirms win 2 is focused -> clears optimistic guard cleanly
+        let mut w1_off = w1;
+        w1_off.is_focused = false;
+        let mut w2_on = w2;
+        w2_on.is_focused = true;
+        model.apply_snapshot(WindowSnapshot {
+            windows: vec![w1_off, w2_on],
+            ..Default::default()
+        });
+        assert!(model.snapshot.windows.iter().find(|w| w.id == 2).unwrap().is_focused);
+        assert!(model.optimistic_focus.is_none());
     }
 }
