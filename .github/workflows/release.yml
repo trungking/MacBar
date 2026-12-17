@@ -1,0 +1,114 @@
+name: Release MacBar
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag name (e.g. v0.1.0). Leave empty to use Cargo.toml version."
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release-macos:
+    name: Build & Release macOS Installer (arm64)
+    runs-on: macos-14
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release version & tag
+        id: meta
+        run: |
+          if [[ "${{ github.event_name }}" == "push" && "${{ github.ref_type }}" == "tag" ]]; then
+            TAG="${{ github.ref_name }}"
+          elif [[ -n "${{ inputs.tag }}" ]]; then
+            TAG="${{ inputs.tag }}"
+          else
+            PKG_VER="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+            TAG="v${PKG_VER}"
+          fi
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "Releasing MacBar ${VERSION} (tag: ${TAG})"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit tests
+        run: cargo test --locked
+
+      - name: Import release code-signing certificate
+        env:
+          APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: |
+          if [[ -z "${APPLE_CERTIFICATE_P12}" || -z "${APPLE_CERTIFICATE_PASSWORD}" ]]; then
+            echo "No signing certificate secrets set; falling back to ad-hoc signing."
+            exit 0
+          fi
+          KEYCHAIN_PATH="${RUNNER_TEMP}/macbar-signing.keychain-db"
+          KEYCHAIN_PASS="$(openssl rand -hex 16)"
+          CERT_PATH="${RUNNER_TEMP}/certificate.p12"
+          CERT_PASS="$(printf '%s' "${APPLE_CERTIFICATE_PASSWORD}" | tr -d '\r\n')"
+          printf '%s' "${APPLE_CERTIFICATE_P12}" | tr -d '[:space:]' | base64 --decode > "${CERT_PATH}"
+          security create-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+          security set-keychain-settings -lut 21600 "${KEYCHAIN_PATH}"
+          security unlock-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+          security import "${CERT_PATH}" -P "${CERT_PASS}" -A -t cert -f pkcs12 -k "${KEYCHAIN_PATH}"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+          security list-keychain -d user -s "${KEYCHAIN_PATH}" login.keychain-db
+          echo "MACBAR_SIGN_KEYCHAIN=${KEYCHAIN_PATH}" >> "${GITHUB_ENV}"
+          rm -f "${CERT_PATH}"
+          echo "Imported release signing certificate into temporary keychain."
+
+      - name: Build MacBar.app and macOS .dmg installer
+        env:
+          MACBAR_VERSION: ${{ steps.meta.outputs.version }}
+          MACBAR_SIGN_IDENTITY: ${{ secrets.MACBAR_SIGN_IDENTITY }}
+        run: |
+          chmod +x scripts/bundle.sh scripts/make-dmg.sh
+          ./scripts/bundle.sh --release --online
+          codesign --verify --deep --strict target/release/MacBar.app
+          codesign -d -r - target/release/MacBar.app 2>&1
+          ./scripts/make-dmg.sh target/release/MacBar.app "${MACBAR_VERSION}" arm64
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: MacBar-${{ steps.meta.outputs.version }}-macos-arm64
+          path: dist/*
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: MacBar ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          body: |
+            ## Install MacBar ${{ steps.meta.outputs.tag }}
+
+            1. Download **`MacBar-${{ steps.meta.outputs.version }}-arm64.dmg`** below.
+            2. Open the `.dmg` and drag **MacBar.app** into **Applications**.
+            3. Launch **MacBar** from Applications.
+               - *Unsigned/ad-hoc build note*: If macOS Gatekeeper warns on first launch, run:
+                 ```bash
+                 xattr -dr com.apple.quarantine /Applications/MacBar.app
+                 ```
+            4. Click **Enable Accessibility** on the right edge of MacBar (or enable it under **System Settings → Privacy & Security → Accessibility**) for window titles, instant Safe Area clamping, minimize/close controls, and global hotkeys.
+          files: |
+            dist/MacBar-*.dmg
+            dist/MacBar-*.zip
+            dist/SHA256SUMS.txt

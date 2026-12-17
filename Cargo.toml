@@ -1,0 +1,96 @@
+[package]
+name = "macbar"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+authors = ["trungking"]
+repository = "https://github.com/trungking/MacBar"
+homepage = "https://github.com/trungking/MacBar"
+description = "Fast, GPU-accelerated Windows-style taskbar and Start Menu for macOS built with Rust and GPUI"
+keywords = ["macos", "taskbar", "gpui", "start-menu", "dock"]
+categories = ["os::macos-apis", "gui"]
+
+[[bin]]
+name = "MacBar"
+path = "src/main.rs"
+
+[dependencies]
+gpui = { version = "=0.3.0", default-features = false, features = ["font-kit"] }
+gpui_platform = { version = "=0.3.0", default-features = false, features = ["font-kit", "runtime_shaders"] }
+raw-window-handle = "0.6"
+image = { version = "0.25", default-features = false }
+smallvec = "1.15"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+dirs = "6.0"
+parking_lot = "0.12"
+crossbeam-channel = "0.5"
+log = "0.4"
+env_logger = "0.11"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = [
+    "NSArray",
+    "NSBundle",
+    "NSData",
+    "NSDictionary",
+    "NSFileManager",
+    "NSGeometry",
+    "NSNotification",
+    "NSObject",
+    "NSString",
+    "NSURL",
+    "block2",
+] }
+objc2-app-kit = { version = "0.3", features = [
+    "NSApplication",
+    "NSBitmapImageRep",
+    "NSColor",
+    "NSEvent",
+    "NSGraphics",
+    "NSGraphicsContext",
+    "NSImage",
+    "NSImageRep",
+    "NSPanel",
+    "NSResponder",
+    "NSRunningApplication",
+    "NSScreen",
+    "NSView",
+    "NSWindow",
+    "NSWorkspace",
+    "block2",
+] }
+objc2-core-foundation = { version = "0.3", features = [
+    "CFArray",
+    "CFBase",
+    "CFCGTypes",
+    "CFDictionary",
+    "CFNumber",
+    "CFString",
+    "CFURL",
+] }
+objc2-core-graphics = { version = "0.3", features = [
+    "CGColorSpace",
+    "CGContext",
+    "CGBitmapContext",
+    "CGGeometry",
+    "CGImage",
+    "CGWindow",
+    "CGWindowLevel",
+] }
+block2 = "0.6"
+
+[patch.crates-io]
+gpui = { path = "patches/gpui" }
+gpui-macros = { path = "patches/gpui-macros" }
+gpui_platform = { path = "patches/gpui_platform" }
+gpui_platform_apple = { path = "patches/gpui_platform_apple" }
+gpui_platform_macos = { path = "patches/gpui_platform_macos" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 16
+incremental = true
+strip = "symbols"

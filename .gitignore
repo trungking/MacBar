@@ -1,0 +1,21 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Packaging & release artifacts
+/dist/
+*.dmg
+*.zip
+*.pkg
+SHA256SUMS.txt
+
+# Local machine Cargo override (e.g. CommandLineTools DEVELOPER_DIR)
+/.cargo/config.toml
+
+# macOS & editor junk
+.DS_Store
+*.swp
+*.swo
+*.log
+.vscode/
+.idea/
