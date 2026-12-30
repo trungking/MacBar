@@ -6,6 +6,21 @@
 
 A fast, native, GPU-accelerated **Windows-style taskbar and Start Menu for macOS**, written in **Rust** and rendered on Apple Metal with **GPUI**.
 
+![MacBar with the Start Menu open](docs/screenshots/start-menu.png)
+
+<details>
+<summary>More screenshots</summary>
+
+**Taskbar**
+
+![MacBar taskbar with pinned apps and window tabs](docs/screenshots/taskbar.png)
+
+**Settings**
+
+<img src="docs/screenshots/settings.png" alt="MacBar Settings window" width="499">
+
+</details>
+
 ---
 
 ## Features
