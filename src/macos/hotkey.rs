@@ -318,6 +318,8 @@ mod tap_ffi {
 
     pub const K_CG_KEYBOARD_EVENT_KEYCODE: u32 = 9;
 
+    pub const K_CG_EVENT_SOURCE_STATE_HID_SYSTEM: i32 = 1;
+
     pub const K_CG_EVENT_FLAG_MASK_SHIFT: u64 = 0x0002_0000;
     pub const K_CG_EVENT_FLAG_MASK_CONTROL: u64 = 0x0004_0000;
     pub const K_CG_EVENT_FLAG_MASK_ALTERNATE: u64 = 0x0008_0000;
@@ -355,6 +357,7 @@ mod tap_ffi {
         pub fn CGEventGetIntegerValueField(event: CGEventRef, field: u32) -> i64;
         pub fn CGEventCreate(source: *const c_void) -> CGEventRef;
         pub fn CGEventGetLocation(event: CGEventRef) -> RawCGPoint;
+        pub fn CGEventSourceCounterForEventType(state_id: i32, event_type: u32) -> u32;
     }
 
     #[link(name = "CoreFoundation", kind = "framework")]
@@ -571,6 +574,8 @@ pub fn display_id_at_mouse_cursor(monitors: &[MonitorInfo]) -> u32 {
 pub struct WinKeyTapDetector {
     down_at: Option<Instant>,
     down_keycode: Option<i64>,
+    /// Hardware key/click counter at the moment the modifier went down.
+    presses_at_down: u32,
     interrupted: bool,
 }
 
@@ -578,11 +583,7 @@ impl WinKeyTapDetector {
     const MAX_TAP_DURATION: Duration = Duration::from_millis(500);
 
     pub fn new() -> Self {
-        Self {
-            down_at: None,
-            down_keycode: None,
-            interrupted: false,
-        }
+        Self::default()
     }
 
     pub fn reset(&mut self) {
@@ -598,12 +599,17 @@ impl WinKeyTapDetector {
     }
 
     /// Returns `true` if a clean solo press→release of the configured modifier just completed.
+    ///
+    /// `hw_presses` is the running hardware key/click counter (see `hardware_press_count`). It
+    /// catches shortcuts whose key never reaches our tap because another app claimed it first,
+    /// e.g. a clipboard manager's Win+V.
     pub fn on_modifier_flags(
         &mut self,
         target_pressed: bool,
         other_modifiers_pressed: bool,
         event_keycode: i64,
         expected_keycode: Option<i64>,
+        hw_presses: u32,
         now: Instant,
     ) -> bool {
         let keycode_ok = match expected_keycode {
@@ -617,6 +623,7 @@ impl WinKeyTapDetector {
             } else if self.down_at.is_none() {
                 self.down_at = Some(now);
                 self.down_keycode = Some(event_keycode);
+                self.presses_at_down = hw_presses;
                 self.interrupted = false;
             } else if self.down_keycode != Some(event_keycode) && event_keycode > 0 {
                 // Both left and right sides pressed simultaneously
@@ -632,11 +639,29 @@ impl WinKeyTapDetector {
             self.interrupted = false;
 
             !was_interrupted
+                && hw_presses == self.presses_at_down
                 && keycode_ok
                 && !other_modifiers_pressed
                 && now.saturating_duration_since(down_at) <= Self::MAX_TAP_DURATION
         }
     }
+}
+
+/// Total key and mouse-button presses reported by the hardware since login. Unlike an event tap,
+/// this still counts presses consumed by other apps' global hotkeys or event taps, or hidden by
+/// secure input. Needs no permissions.
+#[cfg(target_os = "macos")]
+fn hardware_press_count() -> u32 {
+    use tap_ffi::*;
+    [
+        K_CG_EVENT_KEY_DOWN,
+        K_CG_EVENT_LEFT_MOUSE_DOWN,
+        K_CG_EVENT_RIGHT_MOUSE_DOWN,
+        K_CG_EVENT_OTHER_MOUSE_DOWN,
+    ]
+    .into_iter()
+    .map(|ty| unsafe { CGEventSourceCounterForEventType(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM, ty) })
+    .fold(0, u32::wrapping_add)
 }
 
 #[cfg(target_os = "macos")]
@@ -768,6 +793,7 @@ unsafe extern "C" fn event_tap_callback(
                     other_mods,
                     keycode,
                     expected_kc,
+                    hardware_press_count(),
                     Instant::now(),
                 ) && ctx.shared.should_fire_trigger()
                 {
@@ -964,12 +990,13 @@ mod tests {
     fn solo_modifier_tap_triggers_start() {
         let mut det = WinKeyTapDetector::new();
         let t0 = Instant::now();
-        assert!(!det.on_modifier_flags(true, false, 55, Some(55), t0));
+        assert!(!det.on_modifier_flags(true, false, 55, Some(55), 0, t0));
         assert!(det.on_modifier_flags(
             false,
             false,
             55,
             Some(55),
+            0,
             t0 + Duration::from_millis(90)
         ));
     }
@@ -979,12 +1006,13 @@ mod tests {
         let mut det = WinKeyTapDetector::new();
         let t0 = Instant::now();
         // Bound to Right Command (54), pressing Left Command (55) must NOT trigger
-        assert!(!det.on_modifier_flags(true, false, 55, Some(54), t0));
+        assert!(!det.on_modifier_flags(true, false, 55, Some(54), 0, t0));
         assert!(!det.on_modifier_flags(
             false,
             false,
             55,
             Some(54),
+            0,
             t0 + Duration::from_millis(80)
         ));
     }
@@ -993,14 +1021,42 @@ mod tests {
     fn modifier_shortcut_does_not_trigger_start() {
         let mut det = WinKeyTapDetector::new();
         let t0 = Instant::now();
-        assert!(!det.on_modifier_flags(true, false, 55, None, t0));
+        assert!(!det.on_modifier_flags(true, false, 55, None, 0, t0));
         det.on_other_activity(); // e.g., Cmd+C or Cmd+Tab or Cmd+Click
         assert!(!det.on_modifier_flags(
             false,
             false,
             55,
             None,
+            0,
             t0 + Duration::from_millis(120)
+        ));
+    }
+
+    #[test]
+    fn shortcut_key_consumed_by_another_app_does_not_trigger_start() {
+        let mut det = WinKeyTapDetector::new();
+        let t0 = Instant::now();
+        // Win+V claimed by a clipboard manager: our tap never sees V, only the hardware counter moves
+        assert!(!det.on_modifier_flags(true, false, 59, Some(59), 41, t0));
+        assert!(!det.on_modifier_flags(
+            false,
+            false,
+            59,
+            Some(59),
+            42,
+            t0 + Duration::from_millis(120)
+        ));
+        // The next clean tap still opens Start
+        let t1 = t0 + Duration::from_millis(400);
+        assert!(!det.on_modifier_flags(true, false, 59, Some(59), 42, t1));
+        assert!(det.on_modifier_flags(
+            false,
+            false,
+            59,
+            Some(59),
+            42,
+            t1 + Duration::from_millis(90)
         ));
     }
 
@@ -1008,12 +1064,13 @@ mod tests {
     fn long_modifier_hold_does_not_trigger_start() {
         let mut det = WinKeyTapDetector::new();
         let t0 = Instant::now();
-        assert!(!det.on_modifier_flags(true, false, 55, None, t0));
+        assert!(!det.on_modifier_flags(true, false, 55, None, 0, t0));
         assert!(!det.on_modifier_flags(
             false,
             false,
             55,
             None,
+            0,
             t0 + Duration::from_millis(650)
         ));
     }
@@ -1022,12 +1079,13 @@ mod tests {
     fn modifier_chord_does_not_trigger_start() {
         let mut det = WinKeyTapDetector::new();
         let t0 = Instant::now();
-        assert!(!det.on_modifier_flags(true, false, 55, None, t0));
+        assert!(!det.on_modifier_flags(true, false, 55, None, 0, t0));
         assert!(!det.on_modifier_flags(
             true,
             true,
             56,
             None,
+            0,
             t0 + Duration::from_millis(30)
         ));
         assert!(!det.on_modifier_flags(
@@ -1035,6 +1093,7 @@ mod tests {
             false,
             56,
             None,
+            0,
             t0 + Duration::from_millis(60)
         ));
         assert!(!det.on_modifier_flags(
@@ -1042,6 +1101,7 @@ mod tests {
             false,
             55,
             None,
+            0,
             t0 + Duration::from_millis(90)
         ));
     }
