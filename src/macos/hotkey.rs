@@ -368,6 +368,7 @@ mod tap_ffi {
             port: CFMachPortRef,
             order: isize,
         ) -> CFRunLoopSourceRef;
+        pub fn CFMachPortInvalidate(port: CFMachPortRef);
         pub fn CFRunLoopGetCurrent() -> CFRunLoopRef;
         pub fn CFRunLoopAddSource(
             rl: CFRunLoopRef,
@@ -876,6 +877,17 @@ unsafe extern "C" fn event_tap_callback(
     event
 }
 
+/// Remove an event tap for good. Releasing it is not enough: the tap can stay enabled with nobody
+/// answering it, and then the first keys typed anywhere are lost until macOS times it out (~1s).
+#[cfg(target_os = "macos")]
+unsafe fn destroy_event_tap(tap: tap_ffi::CFMachPortRef) {
+    unsafe {
+        tap_ffi::CGEventTapEnable(tap, false);
+        tap_ffi::CFMachPortInvalidate(tap);
+        tap_ffi::CFRelease(tap as *const core::ffi::c_void);
+    }
+}
+
 /// Probe whether macOS actually allows keyboard event taps (Apple clears keyboard bits from
 /// mixed masks instead of returning NULL, so we MUST probe keyboard-only first!).
 #[cfg(target_os = "macos")]
@@ -896,7 +908,7 @@ fn probe_keyboard_tap_option() -> Option<u32> {
             )
         };
         if !probe.is_null() {
-            unsafe { CFRelease(probe as *const core::ffi::c_void) };
+            unsafe { destroy_event_tap(probe) };
             return Some(opt);
         }
     }
@@ -969,7 +981,7 @@ pub fn spawn_win_key_listener(shared: Arc<HotkeySharedState>, event_tx: Sender<H
                         CFRelease(source as *const core::ffi::c_void);
                     }
                     shared.tap_active.store(false, Ordering::Relaxed);
-                    CFRelease(tap as *const core::ffi::c_void);
+                    destroy_event_tap(tap);
                     (*ctx).tap = std::ptr::null_mut();
                 }
 
