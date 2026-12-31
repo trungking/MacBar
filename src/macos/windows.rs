@@ -901,6 +901,44 @@ fn decide_safe_area_clamp(
     }
 }
 
+/// Decide which display owns a window. Returns the display and whether it should be remembered.
+///
+/// CoreGraphics bounds follow the minimize/restore animation, so a window on display 2 is briefly
+/// reported on whichever display holds the Dock. They are only trusted while they agree with the
+/// remembered display; any change must be confirmed by `real_frame` (the window's own frame, which
+/// stays put during the animation).
+fn resolve_window_display(
+    cg_bounds: Option<ScreenRect>,
+    cached: Option<u32>,
+    real_frame: impl FnOnce() -> Option<ScreenRect>,
+    monitors: &[MonitorInfo],
+    primary_display_id: u32,
+) -> (u32, bool) {
+    let cg_display = cg_bounds.map(|b| display_id_for_quartz_rect(b, monitors));
+
+    if let Some(cached) = cached {
+        if monitors.iter().any(|m| m.display_id == cached) {
+            if cg_display.is_none_or(|d| d == cached) {
+                return (cached, true);
+            }
+            let confirmed = real_frame().map(|b| display_id_for_quartz_rect(b, monitors));
+            return (confirmed.unwrap_or(cached), true);
+        }
+        if cg_display.is_none() {
+            // Its display is disconnected: show it on the primary one, but remember where it was.
+            return (primary_display_id, false);
+        }
+    }
+
+    match real_frame()
+        .map(|b| display_id_for_quartz_rect(b, monitors))
+        .or(cg_display)
+    {
+        Some(d) => (d, true),
+        None => (primary_display_id, false),
+    }
+}
+
 /// Stateful window tracker running on a dedicated background thread.
 /// Maintains stable taskbar ordering and remembers each window's monitor even when minimized/hidden.
 pub struct WindowTracker {
@@ -1101,10 +1139,11 @@ impl WindowTracker {
                 if let Some(t) = &cg_entry.title {
                     item.title = t.clone();
                 }
-                if !monitors.is_empty() {
-                    let d = display_id_for_quartz_rect(cg_entry.bounds, &monitors);
-                    item.display_id = d;
-                    self.last_display_by_win.insert(wid, d);
+                // Keep its display: these bounds may be mid-animation. The next AX poll corrects it.
+                if !monitors.is_empty()
+                    && !monitors.iter().any(|m| m.display_id == item.display_id)
+                {
+                    item.display_id = display_id_for_quartz_rect(cg_entry.bounds, &monitors);
                 }
                 preserved_windows.push(item);
                 return true;
@@ -1121,7 +1160,10 @@ impl WindowTracker {
                 if let Some(t) = &cg_entry.title {
                     item.title = t.clone();
                 }
-                if !monitors.iter().any(|m| m.display_id == item.display_id) {
+                if !cg_entry.is_onscreen && !monitors.is_empty() {
+                    // Once off screen, CoreGraphics reports the window's real frame again
+                    item.display_id = display_id_for_quartz_rect(cg_entry.bounds, &monitors);
+                } else if !monitors.iter().any(|m| m.display_id == item.display_id) {
                     item.display_id = primary_display_id;
                 }
                 preserved_windows.push(item);
@@ -1305,18 +1347,7 @@ impl WindowTracker {
                     let bounds = if let Some(cg) = cg_entry {
                         Some(cg.bounds)
                     } else {
-                        match (
-                            unsafe { ax_copy_point(win_elem, "AXPosition") },
-                            unsafe { ax_copy_size(win_elem, "AXSize") },
-                        ) {
-                            (Some(pt), Some(sz)) => Some(ScreenRect {
-                                x: pt.x,
-                                y: pt.y,
-                                width: sz.width,
-                                height: sz.height,
-                            }),
-                            _ => None,
-                        }
+                        ax_window_frame(win_elem)
                     };
 
                     // Skip tiny popups/tooltips unless minimized
@@ -1356,23 +1387,22 @@ impl WindowTracker {
                     }
 
                     // Determine which monitor owns this window!
-                    let display_id = if let Some(cg) = cg_entry {
-                        let d = display_id_for_quartz_rect(cg.bounds, monitors);
-                        self.last_display_by_win.insert(stable_id, d);
-                        d
-                    } else if let Some(&cached) = self.last_display_by_win.get(&stable_id) {
-                        if monitors.iter().any(|m| m.display_id == cached) {
-                            cached
-                        } else {
-                            primary_display_id
-                        }
-                    } else if let Some(b) = bounds {
-                        let d = display_id_for_quartz_rect(b, monitors);
-                        self.last_display_by_win.insert(stable_id, d);
-                        d
-                    } else {
-                        primary_display_id
-                    };
+                    let (display_id, remember) = resolve_window_display(
+                        cg_entry.map(|cg| cg.bounds),
+                        self.last_display_by_win.get(&stable_id).copied(),
+                        || {
+                            if cg_entry.is_some() {
+                                ax_window_frame(win_elem)
+                            } else {
+                                bounds
+                            }
+                        },
+                        monitors,
+                        primary_display_id,
+                    );
+                    if remember {
+                        self.last_display_by_win.insert(stable_id, display_id);
+                    }
 
                     let mon_opt = monitors.iter().find(|m| m.display_id == display_id);
 
@@ -1407,18 +1437,7 @@ impl WindowTracker {
                                 });
 
                             if !clearly_safe {
-                                let fresh_ax_bounds = match (
-                                    unsafe { ax_copy_point(win_elem, "AXPosition") },
-                                    unsafe { ax_copy_size(win_elem, "AXSize") },
-                                ) {
-                                    (Some(pt), Some(sz)) => Some(ScreenRect {
-                                        x: pt.x,
-                                        y: pt.y,
-                                        width: sz.width,
-                                        height: sz.height,
-                                    }),
-                                    _ => bounds,
-                                };
+                                let fresh_ax_bounds = ax_window_frame(win_elem).or(bounds);
                                 if let Some(b) = fresh_ax_bounds {
                                     // If CoreGraphics bounds still lag behind AX bounds (> 3px), macOS is
                                     // mid-animation (e.g. Window -> Fill spring): wait without clamping!
@@ -1641,6 +1660,20 @@ fn find_ax_window(pid: i32, target_id: u32, ax_index: usize) -> Option<ax_ffi::A
     } else {
         Some(matched)
     }
+}
+
+/// The window's own frame in Quartz coordinates, unaffected by minimize/restore animations.
+#[cfg(target_os = "macos")]
+fn ax_window_frame(win: ax_ffi::AXUIElementRef) -> Option<ScreenRect> {
+    use ax_ffi::*;
+    let pt = unsafe { ax_copy_point(win, "AXPosition") }?;
+    let sz = unsafe { ax_copy_size(win, "AXSize") }?;
+    Some(ScreenRect {
+        x: pt.x,
+        y: pt.y,
+        width: sz.width,
+        height: sz.height,
+    })
 }
 
 #[cfg(target_os = "macos")]
@@ -2115,6 +2148,88 @@ pub fn spawn_ax_resize_observer(_wake_tx: Sender<()>) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rect(x: f64, y: f64, width: f64, height: f64) -> ScreenRect {
+        ScreenRect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    /// Display 1 (primary, holds the Dock) with display 2 to its right.
+    fn two_displays() -> Vec<MonitorInfo> {
+        [
+            (1, true, rect(0.0, 0.0, 1440.0, 900.0)),
+            (2, false, rect(1440.0, 0.0, 1920.0, 1080.0)),
+        ]
+        .into_iter()
+        .map(|(display_id, is_primary, frame)| MonitorInfo {
+            display_id,
+            is_primary,
+            quartz_frame: frame,
+            cocoa_frame: frame,
+        })
+        .collect()
+    }
+
+    #[test]
+    fn minimizing_on_second_display_keeps_its_tab_there() {
+        let mons = two_displays();
+        let real = rect(2200.0, 403.0, 400.0, 272.0);
+        // Bounds CoreGraphics reports while the window flies into (and back out of) the Dock
+        for flying in [
+            rect(1722.0, 413.0, 401.0, 275.0),
+            rect(1064.0, 517.0, 401.0, 229.0),
+            rect(228.0, 751.0, 401.0, 79.0),
+            rect(-41.0, 812.0, 29.0, 24.0),
+        ] {
+            assert_eq!(
+                resolve_window_display(Some(flying), Some(2), || Some(real), &mons, 1),
+                (2, true)
+            );
+            // First seen mid-animation, and Accessibility briefly not answering
+            assert_eq!(
+                resolve_window_display(Some(flying), None, || Some(real), &mons, 1),
+                (2, true)
+            );
+            assert_eq!(
+                resolve_window_display(Some(flying), Some(2), || None, &mons, 1),
+                (2, true)
+            );
+        }
+        // Fully minimized: no on-screen bounds left
+        assert_eq!(
+            resolve_window_display(None, Some(2), || Some(real), &mons, 1),
+            (2, true)
+        );
+    }
+
+    #[test]
+    fn moving_a_window_to_another_display_moves_its_tab() {
+        let mons = two_displays();
+        let moved = rect(300.0, 200.0, 400.0, 272.0);
+        assert_eq!(
+            resolve_window_display(Some(moved), Some(2), || Some(moved), &mons, 1),
+            (1, true)
+        );
+    }
+
+    #[test]
+    fn minimized_window_returns_when_its_display_reconnects() {
+        let mons = two_displays();
+        let real = rect(2200.0, 403.0, 400.0, 272.0);
+        // Display 2 unplugged: shown on the primary display without forgetting display 2
+        assert_eq!(
+            resolve_window_display(None, Some(2), || Some(real), &mons[..1], 1),
+            (1, false)
+        );
+        assert_eq!(
+            resolve_window_display(None, Some(2), || Some(real), &mons, 1),
+            (2, true)
+        );
+    }
 
     #[test]
     fn clamps_maximized_window_above_taskbar() {
