@@ -571,7 +571,7 @@ pub fn toggle_start_menu(display_id: u32, cx: &mut App) {
             m.start_menu_last_display_id = display_id;
             m.start_menu_opened_at = Some(Instant::now());
             m.start_menu_closed_at = None;
-            // Lazily trigger background preloading of remaining Start Menu icons on first open
+            // Pick up newly installed apps & lazily preload remaining Start Menu icons in background
             let _ = m.preload_all_icons_tx.try_send(());
             cx.notify();
             (true, m.config.bar_height as f64)

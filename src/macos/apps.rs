@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -85,8 +85,9 @@ fn read_bundle_metadata(_path_str: &str, fallback_name: String) -> (String, Opti
     (fallback_name, None)
 }
 
-/// Scans standard macOS application directories and returns a sorted list of installed apps.
-pub fn scan_installed_apps() -> Vec<AppInfo> {
+/// Lists every `.app` bundle in the standard application folders. Only reads directory entries, so
+/// it is cheap enough to run each time the Start Menu opens to notice installs and uninstalls.
+pub fn list_installed_app_paths() -> Vec<String> {
     let mut roots: Vec<(PathBuf, usize)> = vec![
         (PathBuf::from("/Applications"), 2),
         (PathBuf::from("/System/Applications"), 2),
@@ -97,23 +98,25 @@ pub fn scan_installed_apps() -> Vec<AppInfo> {
         roots.push((home.join("Applications"), 2));
     }
 
-    let mut seen_paths: HashSet<String> = HashSet::new();
-    let mut apps: Vec<AppInfo> = Vec::with_capacity(128);
-
     // Always include Finder
-    let finder = Path::new("/System/Library/CoreServices/Finder.app");
-    if finder.exists() {
-        if let Some(info) = AppInfo::from_path(finder) {
-            seen_paths.insert(info.path.clone());
-            apps.push(info);
-        }
+    let mut paths = BTreeSet::new();
+    let finder = "/System/Library/CoreServices/Finder.app";
+    if Path::new(finder).exists() {
+        paths.insert(finder.to_string());
     }
 
     for (root, max_depth) in roots {
-        if root.exists() {
-            collect_apps_recursive(&root, 0, max_depth, &mut seen_paths, &mut apps);
-        }
+        collect_app_paths(&root, 0, max_depth, &mut paths);
     }
+    paths.into_iter().collect()
+}
+
+/// Reads names & bundle IDs for `paths` and returns the apps sorted for display.
+pub fn load_apps(paths: &[String]) -> Vec<AppInfo> {
+    let mut apps: Vec<AppInfo> = paths
+        .iter()
+        .filter_map(|p| AppInfo::from_path(Path::new(p)))
+        .collect();
 
     // Sort case-insensitively by name, tie-breaking by path
     apps.sort_by(|a, b| {
@@ -126,13 +129,7 @@ pub fn scan_installed_apps() -> Vec<AppInfo> {
     apps
 }
 
-fn collect_apps_recursive(
-    dir: &Path,
-    depth: usize,
-    max_depth: usize,
-    seen_paths: &mut HashSet<String>,
-    out: &mut Vec<AppInfo>,
-) {
+fn collect_app_paths(dir: &Path, depth: usize, max_depth: usize, out: &mut BTreeSet<String>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -147,18 +144,10 @@ fn collect_apps_recursive(
         }
 
         if path.extension().and_then(|e| e.to_str()) == Some("app") {
-            let path_str = path.to_string_lossy().to_string();
-            if seen_paths.insert(path_str) {
-                if let Some(info) = AppInfo::from_path(&path) {
-                    out.push(info);
-                }
-            }
             // Do not recurse inside .app bundles
-            continue;
-        }
-
-        if depth < max_depth && path.is_dir() {
-            collect_apps_recursive(&path, depth + 1, max_depth, seen_paths, out);
+            out.insert(path.to_string_lossy().to_string());
+        } else if depth < max_depth && path.is_dir() {
+            collect_app_paths(&path, depth + 1, max_depth, out);
         }
     }
 }
@@ -209,6 +198,29 @@ pub fn find_start_icon_app_path() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listing_notices_newly_installed_and_removed_apps() {
+        let root = std::env::temp_dir().join(format!("macbar-apps-{}", std::process::id()));
+        let list = || {
+            let mut out = BTreeSet::new();
+            collect_app_paths(&root, 0, 2, &mut out);
+            out.into_iter()
+                .map(|p| p[root.to_string_lossy().len() + 1..].to_string())
+                .collect::<Vec<_>>()
+        };
+        fs::create_dir_all(root.join("Old.app/Contents/Helper.app")).unwrap();
+        fs::create_dir_all(root.join(".hidden.app")).unwrap();
+        assert_eq!(list(), ["Old.app"]);
+
+        fs::create_dir_all(root.join("New.app")).unwrap();
+        fs::create_dir_all(root.join("Chrome Apps.localized/Docs.app")).unwrap();
+        assert_eq!(list(), ["Chrome Apps.localized/Docs.app", "New.app", "Old.app"]);
+
+        fs::remove_dir_all(root.join("Old.app")).unwrap();
+        assert_eq!(list(), ["Chrome Apps.localized/Docs.app", "New.app"]);
+        fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn groups_apps_alphabetically_with_symbols_last() {

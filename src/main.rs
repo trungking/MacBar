@@ -4,7 +4,7 @@ mod state;
 mod ui;
 
 use crate::config::TaskbarConfig;
-use crate::macos::apps::{scan_installed_apps, AppInfo};
+use crate::macos::apps::{list_installed_app_paths, load_apps, AppInfo};
 use crate::macos::autostart::{sync_launch_at_login, SingleInstanceGuard};
 use crate::macos::dock::{apply_hide_macos_dock, capture_original_dock_state};
 use crate::macos::hotkey::{
@@ -197,11 +197,11 @@ fn spawn_app_scanner(
             let mut last_paths: Vec<String> = Vec::new();
             let rescan_tick = crossbeam_channel::tick(Duration::from_secs(300));
 
-            let do_scan = |last_paths: &mut Vec<String>, preload: bool| -> bool {
+            let do_scan = |listing: &[String], last_paths: &mut Vec<String>, preload: bool| -> bool {
                 #[cfg(target_os = "macos")]
-                let apps = objc2::rc::autoreleasepool(|_| scan_installed_apps());
+                let apps = objc2::rc::autoreleasepool(|_| load_apps(listing));
                 #[cfg(not(target_os = "macos"))]
-                let apps = scan_installed_apps();
+                let apps = load_apps(listing);
 
                 *last_paths = apps.iter().map(|a| a.path.clone()).collect();
                 if ui_tx.send(UiEvent::AppsUpdated(apps)).is_err() {
@@ -219,7 +219,8 @@ fn spawn_app_scanner(
 
             // Initial scan: populate app list immediately for instant search, while deferring
             // decoding ~200 Start Menu icons until the user actually opens the Start Menu!
-            if !do_scan(&mut last_paths, false) {
+            let mut last_listing = list_installed_app_paths();
+            if !do_scan(&last_listing, &mut last_paths, false) {
                 return;
             }
 
@@ -230,6 +231,15 @@ fn spawn_app_scanner(
                             break;
                         }
                         while preload_icons_rx.try_recv().is_ok() {}
+                        // Start Menu just opened: pick up apps installed or removed since last scan
+                        let listing = list_installed_app_paths();
+                        if listing != last_listing {
+                            last_listing = listing;
+                            if !do_scan(&last_listing, &mut last_paths, false) {
+                                break;
+                            }
+                            preload_all_requested = false;
+                        }
                         if !preload_all_requested {
                             preload_all_requested = true;
                             for chunk in last_paths.chunks(24) {
@@ -244,12 +254,14 @@ fn spawn_app_scanner(
                             break;
                         }
                         while rescan_rx.try_recv().is_ok() {}
-                        if !do_scan(&mut last_paths, preload_all_requested) {
+                        last_listing = list_installed_app_paths();
+                        if !do_scan(&last_listing, &mut last_paths, preload_all_requested) {
                             break;
                         }
                     }
                     recv(rescan_tick) -> _ => {
-                        if !do_scan(&mut last_paths, preload_all_requested) {
+                        last_listing = list_installed_app_paths();
+                        if !do_scan(&last_listing, &mut last_paths, preload_all_requested) {
                             break;
                         }
                     }
